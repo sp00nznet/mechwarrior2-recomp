@@ -8,7 +8,7 @@ from your own disc into its own `mw2recomp.exe`, `gblrecomp.exe` or
 `mercsrecomp.exe`.
 
 Built on the [pcrecomp](https://github.com/sp00nznet/pcrecomp) toolchain
-(branch `mw2`). The family: the first MechWarrior (1989, DOS) is recompiled in
+(main, from pcrecomp#212). The family: the first MechWarrior (1989, DOS) is recompiled in
 [mechwarrior1-recomp](https://github.com/sp00nznet/mechwarrior1-recomp), and
 MechWarrior 3 in [mechwarrior3-recomp](https://github.com/sp00nznet/mechwarrior3-recomp).
 
@@ -23,19 +23,19 @@ is in this repository or downloaded for you.
 
 Prerequisites: **Python 3.10+** with `pefile`, `capstone`, `unicorn` and
 `Pillow`, **Visual Studio 2022** (or its Build Tools) with *Desktop development
-with C++*, **CMake 3.20+** and **Ninja**, and pcrecomp's `mw2` branch beside
-this folder as `tools`:
+with C++*, **CMake 3.20+** and **Ninja**, and pcrecomp (main) beside this
+folder as `tools`:
 
 ```
 somewhere\mechwarrior2-recomp\
-somewhere\tools\              <- pcrecomp, branch mw2
+somewhere\tools\              <- pcrecomp
 ```
 
 ### Step by step
 
 ```bat
 :: 0. the toolkit
-git clone -b mw2 https://github.com/sp00nznet/pcrecomp ..\tools
+git clone https://github.com/sp00nznet/pcrecomp ..\tools
 py -3 -m pip install --user pefile capstone unicorn pillow
 
 :: 1. your discs -> game\MW2, game\GBL, game\MERCS (+ the installed layout and
