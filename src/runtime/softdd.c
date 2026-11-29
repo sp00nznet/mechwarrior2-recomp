@@ -33,6 +33,7 @@
 
 #include "softdd.h"
 #include "softdd_int.h"
+#include "gpu3d/gpu3d.h"
 
 int         softdd_headless;
 int         softdd_scale = 0;   /* --scale N; 0: fit the screen */
@@ -140,6 +141,27 @@ static void surf_pixfmt(Surf* s, DDPIXELFORMAT* pf) {
     }
 }
 
+/* What the game does with each kind of surface (caps, size, depth): the
+ * DirectDraw half of d3d5_report's census. */
+static struct { DWORD caps; int w, h, bpp; long made, locks, blt_to, blt_from, fast_to, fast_from, dcs, fills; } g_sc[48];
+static int g_nsc;
+static int sc_of(Surf* s) {
+    if (!s) return -1;
+    for (int i = 0; i < g_nsc; i++)
+        if (g_sc[i].caps == s->caps && g_sc[i].w == s->w && g_sc[i].h == s->h && g_sc[i].bpp == s->bpp) return i;
+    if (g_nsc == 48) return -1;
+    g_sc[g_nsc].caps = s->caps, g_sc[g_nsc].w = s->w, g_sc[g_nsc].h = s->h, g_sc[g_nsc].bpp = s->bpp;
+    return g_nsc++;
+}
+#define SC(s, field) do { int k_ = sc_of(s); if (k_ >= 0) g_sc[k_].field++; } while (0)
+void softdd_report(void) {
+    for (int i = 0; i < g_nsc; i++)
+        fprintf(stderr, "[softdd] census: caps %08lX %dx%dx%d: made %ld, Lock %ld, Blt to %ld (fill %ld) from %ld, "
+                "BltFast to %ld from %ld, GetDC %ld\n", g_sc[i].caps, g_sc[i].w, g_sc[i].h, g_sc[i].bpp, g_sc[i].made,
+                g_sc[i].locks, g_sc[i].blt_to, g_sc[i].fills, g_sc[i].blt_from, g_sc[i].fast_to, g_sc[i].fast_from,
+                g_sc[i].dcs);
+}
+
 static Surf* surf_new(int w, int h, DWORD caps) {
     Surf* s = (Surf*)calloc(1, sizeof *s);
     s->lpVtbl = &surf_vt;
@@ -159,10 +181,12 @@ static Surf* surf_new(int w, int h, DWORD caps) {
     s->pitch = (w * (s->bpp / 8) + 3) & ~3;
     s->hbm = CreateDIBSection(NULL, bmi_of(s), DIB_RGB_COLORS, (void**)&s->bits, NULL, 0);
     if (!s->hbm) { fprintf(stderr, "[softdd] CreateDIBSection %dx%d failed\n", w, h); exit(5); }
+    SC(s, made);
     return s;
 }
 
 static void surf_free(Surf* s) {
+    gpu3d_texture_free((gpu3d_tex**)&s->gtex);
     free(s->depth);
     if (s->hdc) DeleteDC(s->hdc);
     DeleteObject(s->hbm);
@@ -212,12 +236,75 @@ static void record_frame(Surf* s) {
     fflush(g_rec);
 }
 
-/* --shot: the front buffer as it is presented, never the screen. */
+/* --shot: the front buffer as it is presented, never the screen; on the GPU,
+ * the picture as gpu3d drew it, at its full size. */
 static volatile LONG g_shot_due;
 static char g_shot_path[MAX_PATH];
 void softdd_shot(const char* path) {
+    if (d3d5_gpu && gpu3d_ready()) { gpu3d_shot(path); return; }
     lstrcpynA(g_shot_path, path, MAX_PATH);
     InterlockedExchange(&g_shot_due, 1);
+}
+
+/* The GPU, the first time a picture or a 3D draw needs it: the game's window,
+ * or headless an offscreen picture of softdd_gpu_w x softdd_gpu_h. If Direct3D
+ * 11 can't be had, the original's software rasteriser draws. */
+int softdd_gpu_w = 1920, softdd_gpu_h = 1080;
+HWND softdd_gpu_wnd;
+int softdd_gpu_open(void) {
+    static int tried;
+    if (!d3d5_gpu) return 0;
+    if (gpu3d_ready()) return 1;
+    if (tried) return 0;
+    HWND w = softdd_headless ? NULL : softdd_gpu_wnd ? softdd_gpu_wnd : g_dd ? g_dd->hwnd : NULL;
+    if (!softdd_headless && !w) return 0;   /* not yet: no window */
+    tried = 1;
+    if (!gpu3d_open(w, softdd_gpu_w, softdd_gpu_h)) {
+        fprintf(stderr, "[softdd] no Direct3D 11: the original's software rasteriser draws\n");
+        d3d5_gpu = 0;
+        return 0;
+    }
+    return 1;
+}
+
+/* softdd_compare: the next 3D frame as both renderers drew it, PATH-soft.bmp
+ * (640x480, the original's software 3D with the game's 2D over it) and
+ * PATH-gpu.bmp (gpu3d's picture at its size). */
+static char g_cmp_path[MAX_PATH];
+static void write_shot(Surf* s);
+void softdd_compare(const char* path) {
+    lstrcpynA(g_cmp_path, path, MAX_PATH - 16);
+    d3d5_compare();
+}
+static void write_compare(Surf* front, const Surf* shadow) {
+    char p[MAX_PATH];
+    uint16_t* px = (uint16_t*)malloc((size_t)front->w * front->h * 2);
+    if (!px) return;
+    for (int y = 0; y < front->h; y++) {
+        const uint16_t* f = (const uint16_t*)(front->bits + (size_t)y * front->pitch);
+        const uint16_t* sh = (const uint16_t*)(shadow->bits + (size_t)y * shadow->pitch);
+        for (int x = 0; x < front->w; x++) px[y * front->w + x] = f[x] == KEY16 ? sh[x] : f[x];
+    }
+    Surf c = *front;
+    c.bits = (uint8_t*)px, c.pitch = front->w * 2;
+    _snprintf(p, sizeof p, "%s-soft.bmp", g_cmp_path);
+    lstrcpynA(g_shot_path, p, MAX_PATH);
+    write_shot(&c);
+    free(px);
+    _snprintf(p, sizeof p, "%s-gpu.bmp", g_cmp_path);
+    gpu3d_shot(p);
+}
+
+static void gpu_present(Surf* s) {
+    uint32_t pal[256];
+    const Surf* shadow = d3d5_compare_shadow();
+    if (shadow && s->bpp == 16) write_compare(s, shadow);
+    PALETTEENTRY* e = s->bpp == 8 ? screen_palette() : NULL;
+    if (e) for (int i = 0; i < 256; i++) pal[i] = (uint32_t)e[i].peRed << 16 | (uint32_t)e[i].peGreen << 8 | e[i].peBlue;
+    gpu3d_image img = { s->bits, s->w, s->h, s->pitch, s->bpp, s->rmask, s->gmask, s->bmask, 0, e ? pal : NULL, 0, 0, 0 };
+    gpu3d_view(s->w, s->h, d3d5_wide);
+    gpu3d_present(&img, d3d5_frame_3d() && s->bpp == 16 ? (int)KEY16 : -1);
+    d3d5_frame_done();
 }
 static void write_shot(Surf* s) {
     BITMAPINFO* bi = bmi_of(s);
@@ -232,11 +319,34 @@ static void write_shot(Surf* s) {
     fprintf(stderr, "[shot] frame %ld %dx%dx%d -> %s\n", softdd_frames, s->w, s->h, s->bpp, g_shot_path);
 }
 
+/* Every 5 s: frames a second, and the share of the time spent drawing 3D. */
+static void fps_log(LONG n) {
+    static DWORD t0;
+    static LONG n0;
+    static double draw0;
+    DWORD t = GetTickCount();
+    if (!t0) { t0 = t, n0 = n, draw0 = d3d5_draw_ms; return; }
+    if (t - t0 < 5000) return;
+    fprintf(stderr, "[fps] %.1f a second (frames %ld-%ld), drawing %.0f ms a frame\n",
+            (n - n0) * 1000.0 / (t - t0), n0, n, n > n0 ? (d3d5_draw_ms - draw0) / (n - n0) : 0.0);
+    t0 = t, n0 = n, draw0 = d3d5_draw_ms;
+}
+
 static void present(Surf* s) {
     LONG n = InterlockedIncrement(&softdd_frames);
     if (n == 1 || n == 10 || n == 100 || n % 1000 == 0)
         fprintf(stderr, "[softdd] frame %ld presented\n", n);
+    fps_log(n);
     if (softdd_on_present) softdd_on_present(s->bits, s->w, s->h, s->pitch, n);
+    if (softdd_gpu_open()) {   /* the remaster: the 3D, the 2D over it, the window, the shots */
+        gpu_present(s);
+        if (softdd_stop_after && n >= softdd_stop_after) {
+            fprintf(stderr, "[softdd] %ld frames: stopping (--frames)\n", n);
+            fflush(stderr);
+            ExitProcess(0);
+        }
+        return;
+    }
     if (g_shot_due) { write_shot(s); InterlockedExchange(&g_shot_due, 0); }
     if (softdd_record && (s->bpp == 16 || s->bpp == 8)) {
         if (!g_rec) record_open(s->w, s->h);
@@ -265,6 +375,7 @@ void softdd_present_565(const uint16_t* bits, int w, int h) {
     static Surf s;
     s.w = w, s.h = h, s.pitch = w * 2, s.bpp = 16, s.bits = (uint8_t*)bits;
     s.rmask = 0xF800, s.gmask = 0x07E0, s.bmask = 0x001F;
+    if (d3d5_gpu) { present(&s); return; }   /* the GPU draws it into the window (host.c skips GDI's blit) */
     int headless = softdd_headless;
     softdd_headless = 1;
     present(&s);
@@ -280,9 +391,10 @@ static void maybe_present(Surf* s) {
 /* The game's window was made for a fullscreen mode: a popup, sized by the
  * mode change. Windowed, it gets a caption and a client area of the mode
  * times --scale. */
+int softdd_window_owned;   /* the host's presenter places the window (present_attach) */
 static void fit_window(DD* d) {
     static int placed;
-    if (softdd_headless || !d->hwnd || !d->w || placed) return;
+    if (softdd_headless || softdd_window_owned || !d->hwnd || !d->w || placed) return;
     placed = 1;   /* once: after that the window is the player's to size */
     RECT wa;
     SystemParametersInfoA(SPI_GETWORKAREA, 0, &wa, 0);
@@ -432,6 +544,9 @@ static HRESULT WINAPI s_AddOverlayDirtyRect(IDirectDrawSurface* This, LPRECT r) 
 static HRESULT WINAPI s_Blt(IDirectDrawSurface* This, LPRECT dr, LPDIRECTDRAWSURFACE src,
                            LPRECT sr, DWORD flags, LPDDBLTFX fx) {
     RECT d = dr ? *dr : full(SELF);
+    SC(SELF, blt_to);
+    if (flags & DDBLT_COLORFILL) SC(SELF, fills);
+    if (src) SC(as_surf(src), blt_from);
     if (flags & DDBLT_COLORFILL) {
         fill(SELF, d, (uint16_t)fx->dwFillColor);
     } else if (src) {
@@ -455,6 +570,8 @@ static HRESULT WINAPI s_BltBatch(IDirectDrawSurface* This, LPDDBLTBATCH b, DWORD
 static HRESULT WINAPI s_BltFast(IDirectDrawSurface* This, DWORD x, DWORD y, LPDIRECTDRAWSURFACE src,
                                LPRECT sr, DWORD trans) {
     Surf* s = as_surf(src);
+    SC(SELF, fast_to);
+    SC(s, fast_from);
     RECT r = sr ? *sr : full(s);
     RECT d = { (LONG)x, (LONG)y, (LONG)x + (r.right - r.left), (LONG)y + (r.bottom - r.top) };
     blit(SELF, d, s, r, (trans & DDBLTFAST_SRCCOLORKEY) && s->has_ck, s->ck_lo, s->ck_hi);
@@ -519,6 +636,7 @@ static HRESULT WINAPI s_GetColorKey(IDirectDrawSurface* This, DWORD f, LPDDCOLOR
     return DD_OK;
 }
 static HRESULT WINAPI s_GetDC(IDirectDrawSurface* This, HDC* out) {
+    SC(SELF, dcs);
     if (!SELF->hdc) SELF->hdc = CreateCompatibleDC(NULL);
     SelectObject(SELF->hdc, SELF->hbm);
     *out = SELF->hdc;
@@ -558,6 +676,7 @@ static HRESULT WINAPI s_Initialize(IDirectDrawSurface* This, LPDIRECTDRAW dd, LP
 }
 static HRESULT WINAPI s_IsLost(IDirectDrawSurface* This) { (void)This; return DD_OK; }
 static HRESULT WINAPI s_Lock(IDirectDrawSurface* This, LPRECT r, LPDDSURFACEDESC d, DWORD f, HANDLE e) {
+    SC(SELF, locks);
     (void)f; (void)e;
     fill_desc(SELF, d);
     d->dwFlags |= DDSD_LPSURFACE;

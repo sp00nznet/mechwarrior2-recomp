@@ -17,11 +17,16 @@ long softdd_create(void** out);
 
 /* --shot: write the next presented frame to path (.bmp). */
 void softdd_shot(const char* path);
+/* The next 3D frame by both renderers: PATH-soft.bmp and PATH-gpu.bmp. */
+void softdd_compare(const char* path);
 
 /* A GDI-shown frame, RGB565 w x h, as if flipped (shots, --record, --frames). */
 void softdd_present_565(const uint16_t* bits, int w, int h);
 
 /* Close the recording, so the mp4 is complete. */
 void softdd_finish(void);
+
+/* What the game did with each kind of surface (the watchdog prints it). */
+void softdd_report(void);
 
 #endif

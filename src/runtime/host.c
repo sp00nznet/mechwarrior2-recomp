@@ -42,6 +42,7 @@
 #include "recomp_trace.h"
 #include "softdd.h"
 #include "softdd_int.h"
+#include "gpu3d/gpu3d.h"
 
 #ifndef MW2_TITLE
 #define MW2_TITLE "MW2"
@@ -73,6 +74,13 @@ static char g_cd = 0;                /* the disc's drive letter */
 static char g_guest_cmdline[MAX_PATH + 512];
 static DWORD g_watchdog_s;
 static int g_headless, g_log_files;
+static int g_classic;                /* --classic: the original's software 3D at 640x480 */
+
+static int filter_from_name(const char* s) {
+    static const char* const names[] = { "game", "nearest", "bilinear", "trilinear", "anisotropic" };
+    for (int i = 0; i < 5; i++) if (!_stricmp(s, names[i])) return i;
+    return GPU3D_FILTER_ANISOTROPIC;
+}
 
 static IMAGE_NT_HEADERS32* nt_of(uint32_t base) {
     uint8_t* b = (uint8_t*)(uintptr_t)base;
@@ -241,12 +249,15 @@ static void shim_fopen(void) {   /* cdecl */
     static void* (__cdecl *f)(const char*, const char*);
     if (!f) f = (void* (__cdecl*)(const char*, const char*))msvcrt_fn("fopen");
     g_eax = (uint32_t)(uintptr_t)f(cd_path((const char*)(uintptr_t)ARG(0)), (const char*)(uintptr_t)ARG(1));
+    if (g_log_files) printf("[fopen] %s %s -> %s\n", (const char*)(uintptr_t)ARG(0), (const char*)(uintptr_t)ARG(1),
+                            g_eax ? "ok" : "missing");
     g_esp += 4;
 }
 static void shim__open(void) {
     static int (__cdecl *f)(const char*, int, int);
     if (!f) f = (int (__cdecl*)(const char*, int, int))msvcrt_fn("_open");
     g_eax = (uint32_t)f(cd_path((const char*)(uintptr_t)ARG(0)), (int)ARG(1), (int)ARG(2));
+    if (g_log_files) printf("[open] %s -> %s\n", (const char*)(uintptr_t)ARG(0), (int)g_eax >= 0 ? "ok" : "missing");
     g_esp += 4;
 }
 static void shim__findfirst(void) {
@@ -376,12 +387,44 @@ static void gdi_frame(HDC dst, HDC src, int w, int h) {
 static void shim_BitBlt(void) {
     HDC dst = (HDC)(uintptr_t)ARG(0), src = (HDC)(uintptr_t)ARG(5);
     int w = (int)ARG(3), h = (int)ARG(4);
+    /* The remaster's window is drawn by the GPU (a flip-model swap chain, over
+     * which GDI's drawing never shows): a blit of the shell's frame onto it is
+     * the frame, presented through gpu3d. */
+    if (d3d5_gpu && softdd_gpu_open() && !g_headless && src && WindowFromDC(dst) == softdd_gpu_wnd) {
+        gdi_frame(dst, src, 640, 480);
+        g_eax = (uint32_t)(h > 0 ? h : 1);
+        g_esp += 4 + 9 * 4;
+        return;
+    }
     g_eax = BitBlt(dst, (int)ARG(1), (int)ARG(2), w, h, src, (int)ARG(6), (int)ARG(7), ARG(8));
+    /* Headless in session 0 (ssh) there is no display to draw on and the blit
+     * fails; the frame is read from the shell's own DIB, so it counts as shown. */
+    if (!g_eax && g_headless) {
+        static int once;
+        if (!once++) printf("[host] BitBlt to the window failed (%lu): no display, counted as shown\n", GetLastError());
+        g_eax = 1;
+    }
     if (g_eax) {
         if (src && ARG(8) == SRCCOPY && !ARG(1) && !ARG(2)) gdi_frame(dst, src, w, h);
         g_eax = (uint32_t)(h > 0 ? h : 1);
     }
     g_esp += 4 + 9 * 4;
+}
+
+/* The launcher's window, the one both the shell and the sim draw in: the
+ * GPU's (softdd_gpu_wnd) and, played in a window, the presenter's. */
+static void window_made(HWND w);
+static void shim_CreateWindowExA(void) {
+    uint32_t a[12];
+    for (int i = 0; i < 12; i++) a[i] = ARG(i);
+    HWND h = CreateWindowExA(a[0], (LPCSTR)(uintptr_t)a[1], (LPCSTR)(uintptr_t)a[2], a[3], (int)a[4], (int)a[5],
+                             (int)a[6], (int)a[7], (HWND)(uintptr_t)a[8], (HMENU)(uintptr_t)a[9],
+                             (HINSTANCE)(uintptr_t)a[10], (LPVOID)(uintptr_t)a[11]);
+    DWORD err = h ? 0 : GetLastError();
+    if (h && !a[8] && !(a[3] & WS_CHILD) && !softdd_gpu_wnd) window_made(h);
+    SetLastError(err);
+    g_eax = (uint32_t)(uintptr_t)h;
+    g_esp += 4 + 12 * 4;
 }
 
 static void shim_DirectDrawCreate(void) {
@@ -553,6 +596,7 @@ static native32_shim_t g_shims[] = {
     { "SetSystemPaletteUse", shim_SetSystemPaletteUse }, { "RealizePalette", shim_RealizePalette },
     { "GetSystemMetrics", shim_GetSystemMetrics },
     { "DirectDrawCreate", shim_DirectDrawCreate },
+    { "CreateWindowExA", shim_CreateWindowExA },
     { "DirectDrawEnumerateA", shim_DirectDrawEnumerateA },
     { "MessageBoxA", shim_MessageBoxA },
     { "__p__acmdln", shim___p__acmdln },
@@ -660,7 +704,7 @@ static int mute_process(void) {
  * "SECONDS:what,..." what = a key name (esc, enter, space, tab, up, down,
  * left, right, f1..f10, a letter or digit), click:X:Y, move:X:Y, shot=FILE.
  * Posted to the game's window (a private desktop never has the real input). */
-typedef struct { DWORD at, hold; int vk, x, y, click, move; char shot[MAX_PATH]; } step_t;
+typedef struct { DWORD at, hold; int vk, x, y, click, move, cmp; char shot[MAX_PATH]; } step_t;
 static step_t g_steps[128];
 static int g_nsteps;
 static const struct { const char* n; int vk; } g_keynames[] = {
@@ -668,6 +712,7 @@ static const struct { const char* n; int vk; } g_keynames[] = {
     { "up", VK_UP }, { "down", VK_DOWN }, { "left", VK_LEFT }, { "right", VK_RIGHT },
     { "f1", VK_F1 }, { "f2", VK_F2 }, { "f3", VK_F3 }, { "f4", VK_F4 }, { "f5", VK_F5 },
     { "f6", VK_F6 }, { "f7", VK_F7 }, { "f8", VK_F8 }, { "f9", VK_F9 }, { "f10", VK_F10 },
+    { "f11", VK_F11 }, { "f12", VK_F12 },
 };
 
 static void parse_keys(const char* spec) {
@@ -686,6 +731,7 @@ static void parse_keys(const char* spec) {
             if (hk) { *hk = 0; st.hold = (DWORD)(atof(hk + 1) * 1000); }
         }
         if (!strncmp(what, "shot=", 5)) GetFullPathNameA(what + 5, MAX_PATH, st.shot, NULL);
+        else if (!strncmp(what, "cmp=", 4)) st.cmp = 1, GetFullPathNameA(what + 4, MAX_PATH, st.shot, NULL);
         else if (!strncmp(what, "click:", 6) || !strncmp(what, "move:", 5)) {
             st.click = what[0] == 'c';
             st.move = 1;
@@ -700,16 +746,67 @@ static void parse_keys(const char* spec) {
     }
 }
 
-/* A dialog of ours that is up (the shell's Video Options, QuickTips...). */
+/* A dialog of ours that is up (the shell's Video Options, QuickTips...).
+ * Headless over ssh (session 0) a dialog is never shown, but it is there and
+ * modal all the same. */
 static BOOL CALLBACK find_dialog(HWND w, LPARAM out) {
     char cls[16];
     DWORD pid;
     GetWindowThreadProcessId(w, &pid);
-    if (pid == GetCurrentProcessId() && IsWindowVisible(w) && GetClassNameA(w, cls, sizeof cls) && !strcmp(cls, "#32770")) {
+    if (pid == GetCurrentProcessId() && (IsWindowVisible(w) || g_headless) && GetClassNameA(w, cls, sizeof cls) &&
+        !strcmp(cls, "#32770")) {
         *(HWND*)out = w;
         return FALSE;
     }
     return TRUE;
+}
+
+/* Every dialog that opens, with its controls' text, once: what a key script
+ * must answer. */
+static BOOL CALLBACK log_control(HWND w, LPARAM unused) {
+    char t[96] = "", cls[32] = "";
+    (void)unused;
+    GetWindowTextA(w, t, sizeof t);
+    GetClassNameA(w, cls, sizeof cls);
+    if (t[0]) printf("[dialog]   %s \"%s\" id %d\n", cls, t, GetDlgCtrlID(w));
+    return TRUE;
+}
+static char g_wins[2048];
+static BOOL CALLBACK list_window(HWND w, LPARAM unused) {
+    char t[64] = "", cls[32] = "";
+    DWORD pid;
+    (void)unused;
+    GetWindowThreadProcessId(w, &pid);
+    if (pid != GetCurrentProcessId()) return TRUE;
+    GetWindowTextA(w, t, sizeof t);
+    GetClassNameA(w, cls, sizeof cls);
+    size_t n = strlen(g_wins);
+    _snprintf(g_wins + n, sizeof g_wins - 1 - n, " [%s \"%s\"%s]", cls, t, IsWindowVisible(w) ? " visible" : "");
+    return TRUE;
+}
+static DWORD WINAPI dialog_watch(LPVOID unused) {
+    HWND last = NULL;
+    DWORD t0 = GetTickCount();
+    static char prev[2048];
+    (void)unused;
+    for (;;) {
+        HWND dlg = NULL;
+        Sleep(500);
+        g_wins[0] = 0;
+        EnumWindows(list_window, 0);
+        if (strcmp(prev, g_wins)) {
+            printf("[windows] %.1fs:%s\n", (GetTickCount() - t0) / 1000.0, g_wins);
+            strcpy(prev, g_wins);
+        }
+        EnumWindows(find_dialog, (LPARAM)&dlg);
+        if (dlg && dlg != last) {
+            char t[128] = "";
+            GetWindowTextA(dlg, t, sizeof t);
+            printf("[dialog] \"%s\" opened at %.1fs\n", t, (GetTickCount() - t0) / 1000.0);
+            EnumChildWindows(dlg, log_control, 0);
+        }
+        last = dlg;
+    }
 }
 
 /* Where input goes: an open dialog first, else the game's window. */
@@ -754,6 +851,10 @@ static DWORD WINAPI keys_thread(LPVOID unused) {
         step_t* st = &g_steps[i];
         DWORD at = t0 + st->at, now = GetTickCount();
         if ((int)(at - now) > 0) Sleep(at - now);
+        if (st->cmp) {   /* the next 3D frame by both renderers: SHOT-soft.bmp, SHOT-gpu.bmp */
+            softdd_compare(st->shot);
+            continue;
+        }
         if (st->shot[0]) {
             /* the next frame shown; an idle menu shows none, so its last one */
             LONG before = softdd_frames;
@@ -864,20 +965,54 @@ static int g_npeek;
 static DWORD WINAPI watchdog(LPVOID unused) {
     (void)unused;
     Sleep(g_watchdog_s * 1000);
-    for (int k = 0; k < g_npeek; k++)
-        for (uint32_t o = 0; o < g_peek_len[k]; o += 32) {
-            fprintf(stderr, "[peek] %08X:", g_peek_at[k] + o);
-            for (uint32_t j = 0; j < 32 && o + j < g_peek_len[k]; j++) fprintf(stderr, " %02X", MEM8(g_peek_at[k] + o + j));
+    for (int k = 0; k < g_npeek; k++) {
+        uint32_t at = g_peek_at[k];
+        if (at & 1u << 31) at = MEM32(at & 0x7FFFFFFFu);   /* *ADDR: where the pointer at ADDR points */
+        for (uint32_t o = 0; at && o < g_peek_len[k]; o += 32) {
+            fprintf(stderr, "[peek] %08X:", at + o);
+            for (uint32_t j = 0; j < 32 && o + j < g_peek_len[k]; j++) fprintf(stderr, " %02X", MEM8(at + o + j));
             fprintf(stderr, "\n");
         }
+    }
     fprintf(stderr, "\n[watchdog] %lu s: in sub_%08X (%s), last native call %s, %u indirect calls, %ld frames\n",
             g_watchdog_s, g_cur_func, module_of(g_cur_func), g_cur_import, g_icall_count, softdd_frames);
+    d3d5_report();
+    softdd_report();
     native32_dump_icalls(8);
     recomp_trace_flush();
     softdd_finish();
     fflush(NULL);
     TerminateProcess(GetCurrentProcess(), 4);
     return 0;
+}
+
+static void window_made(HWND w) {
+    softdd_gpu_wnd = w;
+    printf("[host] the game's window %p\n", (void*)w);
+}
+
+/* ---- Hor+ ------------------------------------------------------------------
+ * The sim projects into a 640x480 view and the renderer plugin clips each
+ * polygon to a 2D clip rect: x0, bottom, x1, top as floats at DX5DRAW
+ * 0x10614C70, set when its device is made (0..640) and by SetState(15,
+ * &rect), which only a view smaller than the screen calls. Widened by
+ * g_hor_extra pixels each side, the polygons that cross the 4:3 edges keep
+ * their outer parts, and gpu3d draws them into the wider picture. */
+void sub_106014F0(void);           /* DX5DRAW's SetState, lifted */
+static float g_hor_extra;          /* game pixels added each side: (wide - 1) * 320 */
+#define DX5_CLIP 0x10614C70u
+static void hor_frame(void) {      /* d3d5.c, at each frame's first 3D */
+    float* r = (float*)(uintptr_t)DX5_CLIP;
+    if (r[0] <= 0 && r[2] >= 639) r[0] = -g_hor_extra, r[2] = 640 + g_hor_extra;   /* the screen's rect, not a panel's */
+}
+static void hook_SetState(void) {
+    if (ARG(0) == 15 && ARG(1)) {
+        float* r = (float*)(uintptr_t)ARG(1);
+        static int logged;
+        if (logged < 12 && getenv("MW2_HORLOG")) logged++, printf("[hor+] clip rect %.1f %.1f %.1f %.1f\n", r[0], r[1], r[2], r[3]);
+        if (g_hor_extra > 0 && r[0] <= 0 && r[2] >= 639) r[0] -= g_hor_extra, r[2] += g_hor_extra;   /* the main view, not a HUD panel's */
+    }
+    sub_106014F0();
 }
 
 int main(int argc, char** argv) {
@@ -905,13 +1040,18 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--rebased") && i + 1 < argc) strcpy_s(rebased, sizeof rebased, argv[++i]);
         else if (!strcmp(argv[i], "--peek") && i + 1 < argc && g_npeek < 8) {
             char* c = strchr(argv[++i], ':');
-            g_peek_at[g_npeek] = strtoul(argv[i], NULL, 16);
+            g_peek_at[g_npeek] = argv[i][0] == '*' ? 0x80000000u | strtoul(argv[i] + 1, NULL, 16) : strtoul(argv[i], NULL, 16);
             g_peek_len[g_npeek++] = c ? strtoul(c + 1, NULL, 0) : 64;
         }
         else if (!strcmp(argv[i], "--watchdog") && i + 1 < argc) g_watchdog_s = strtoul(argv[++i], NULL, 0);
         else if (!strcmp(argv[i], "--keys") && i + 1 < argc) parse_keys(argv[++i]);
         else if (!strcmp(argv[i], "--frames") && i + 1 < argc) softdd_stop_after = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--scale") && i + 1 < argc) softdd_scale = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--classic")) g_classic = 1;
+        else if (!strcmp(argv[i], "--res") && i + 1 < argc) sscanf(argv[++i], "%dx%d", &softdd_gpu_w, &softdd_gpu_h);
+        else if (!strcmp(argv[i], "--msaa") && i + 1 < argc) g_gpu3d.msaa = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--filter") && i + 1 < argc) g_gpu3d.filter = filter_from_name(argv[++i]);
+        else if (!strcmp(argv[i], "--wide") && i + 1 < argc) d3d5_wide = (float)atof(argv[++i]);
         else if (!strcmp(argv[i], "--native-trace")) native32_trace_native = 1;
         else if (!strcmp(argv[i], "--callbacks")) native32_trace_callbacks = 1;
         else if (!strcmp(argv[i], "--")) {
@@ -925,6 +1065,10 @@ int main(int argc, char** argv) {
             return argv[i][1] == 'h' || argv[i][2] == 'h' ? 0 : 1;
         }
     }
+    d3d5_gpu = !g_classic;   /* the remaster draws its 3D on the GPU; --classic is the original's software */
+    if (d3d5_wide < 1 || g_classic) d3d5_wide = 1;
+    g_hor_extra = (d3d5_wide - 1) * 320;
+    d3d5_on_frame = hor_frame;
     GetFullPathNameA(game, MAX_PATH, g_disc, NULL);
     _snprintf(g_install, sizeof g_install - 1, "%s\\install", g_disc);
     _snprintf(g_guest_cmdline, sizeof g_guest_cmdline - 1, "\"%s\\%s\"%s", g_install, MW2_LAUNCHER, tail);
@@ -948,6 +1092,7 @@ int main(int argc, char** argv) {
         printf("  mapped %-14s 0x%08X-0x%08X\n", m->name, m->base, m->base + span);
     }
     bind_miles();
+    native32_replace(0x106014F0u, hook_SetState);   /* DX5DRAW's SetState: Hor+'s clip rect (the same plugin on all three discs) */
     int missing = 0;
     for (int i = 0; i < NMODULES; i++) missing += native32_bind(g_modules[i].base, g_shims, g_nshims);
     if (missing) fprintf(stderr, "warning: %d imports unresolved\n", missing);
@@ -966,6 +1111,7 @@ int main(int argc, char** argv) {
     printf("  audio: %s\n", sound ? "on" : m == 2 ? "muted (no audio device)" : "muted");
     if (g_watchdog_s) CloseHandle(CreateThread(NULL, 0, watchdog, NULL, 0, NULL));
     if (g_nsteps) CloseHandle(CreateThread(NULL, 0, keys_thread, NULL, 0, NULL));
+    if (g_nsteps) CloseHandle(CreateThread(NULL, 0, dialog_watch, NULL, 0, NULL));
     if (!attach(g_exe)) return 1;
     printf("  entering 0x%08X\n\n", entry);
     native32_call_guest(entry, 0, NULL);

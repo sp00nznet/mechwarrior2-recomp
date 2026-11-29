@@ -27,12 +27,31 @@ typedef struct Surf {
     float*    depth;                     /* a z-buffer's depth values (raster.c) */
     void*     tcache;                    /* raster.c's converted texture */
     uint32_t  tcache_ver;
+    void*     gtex;                      /* the GPU's copy (gpu3d_tex), freed with the surface */
 } Surf;
+
+/* The GPU (the remaster's): the 3D through gpu3d, at the window's size.
+ * d3d5.c fills the viewport with KEY16 when a frame's 3D begins; softdd's
+ * present makes those pixels holes the 3D shows through. */
+#define KEY16 0x0001u
+extern int d3d5_gpu;                     /* the host's switch: 0 is the original, raster.c */
+extern float d3d5_wide;                  /* Hor+: how much wider than the 2D the 3D is */
+extern void (*d3d5_on_frame)(void);      /* the host's, at each frame's first 3D */
+int  d3d5_frame_3d(void);                /* this frame has 3D */
+void d3d5_frame_done(void);
+void d3d5_compare(void);                 /* the next 3D frame drawn by both renderers */
+const Surf* d3d5_compare_shadow(void);   /* ... the software one's, while that frame is open */
+int  softdd_gpu_open(void);              /* gpu3d on the game's window (offscreen headless); 0 if it can't */
+extern HWND softdd_gpu_wnd;              /* the game's window (the host's CreateWindowExA) */
+extern int  softdd_gpu_w, softdd_gpu_h;  /* headless: the offscreen picture's size */
+extern int  softdd_window_owned;         /* the presenter places the window: softdd leaves it alone */
 
 /* d3d5.c: Direct3D (DirectX 5) over these surfaces. softdd hands it the
  * QueryInterface calls it does not answer itself. */
 HRESULT d3d5_dd_query(REFIID riid, void** out);          /* IDirect3D, IDirect3D2 */
 HRESULT d3d5_surf_query(Surf* s, REFIID riid, void** out); /* textures, a v1 device */
+void d3d5_report(void);                                  /* what the game asked of Direct3D */
+extern double d3d5_draw_ms;                              /* time spent drawing, for the frame-rate log */
 #define SURF_OF_TEX(p) ((Surf*)((char*)(p) - offsetof(Surf, vtex)))
 
 typedef struct {
