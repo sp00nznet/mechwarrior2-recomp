@@ -28,6 +28,7 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 set(PCRECOMP "${CMAKE_SOURCE_DIR}/../tools" CACHE PATH "pcrecomp checkout")
 include(${PCRECOMP}/cmake/pcrecomp_gen.cmake)
 include(${PCRECOMP}/cmake/pcrecomp_gpu3d.cmake)
+include(${PCRECOMP}/cmake/pcrecomp_present.cmake)
 
 option(MW2_TRACE "record a ring buffer of lifted function entries" OFF)
 set(TITLES MW2 GBL MERCS)
@@ -55,6 +56,7 @@ foreach(t ${TITLES})
   )
   pcrecomp_gen_sources(${exe} DIR "${CMAKE_SOURCE_DIR}/src/recomp/gen/${t}")
   pcrecomp_gpu3d(${exe})   # the remaster's 3D: Direct3D 11 at the window's size
+  pcrecomp_present(${exe}) # its window: F10, F11, the ini, the pad
   target_include_directories(${exe} PRIVATE
     src/runtime src/recomp/gen/${t} ${PCRECOMP}/runtime/native32 ${PCRECOMP}/runtime/recomp32)
   target_compile_definitions(${exe} PRIVATE RECOMP_RETADDR=0u _CRT_SECURE_NO_WARNINGS

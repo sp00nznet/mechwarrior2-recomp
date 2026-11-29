@@ -44,6 +44,7 @@
 #include "softdd.h"
 #include "softdd_int.h"
 #include "gpu3d/gpu3d.h"
+#include "present/present.h"
 
 #ifndef MW2_TITLE
 #define MW2_TITLE "MW2"
@@ -246,10 +247,11 @@ static void* msvcrt_fn(const char* name) {
     if (!h) h = LoadLibraryA("msvcrt.dll");
     return (void*)GetProcAddress(h, name);
 }
+static const char* pad_map(const char* name);
 static void shim_fopen(void) {   /* cdecl */
     static void* (__cdecl *f)(const char*, const char*);
     if (!f) f = (void* (__cdecl*)(const char*, const char*))msvcrt_fn("fopen");
-    g_eax = (uint32_t)(uintptr_t)f(cd_path((const char*)(uintptr_t)ARG(0)), (const char*)(uintptr_t)ARG(1));
+    g_eax = (uint32_t)(uintptr_t)f(pad_map(cd_path((const char*)(uintptr_t)ARG(0))), (const char*)(uintptr_t)ARG(1));
     if (g_log_files) printf("[fopen] %s %s -> %s\n", (const char*)(uintptr_t)ARG(0), (const char*)(uintptr_t)ARG(1),
                             g_eax ? "ok" : "missing");
     g_esp += 4;
@@ -539,7 +541,70 @@ AIL_STUB(0) AIL_STUB(4) AIL_STUB(8) AIL_STUB(12) AIL_STUB(16) AIL_STUB(20)
 static void ail_fail_16(void) { g_eax = 1; g_esp += 4 + 16; }    /* waveOutOpen: MMSYSERR_ERROR */
 static void ail_fail_12(void) { g_eax = 1; g_esp += 4 + 12; }    /* midiOutOpen */
 static void ail_status_4(void) { g_eax = 2; g_esp += 4 + 4; }    /* SMP_DONE / SEQ_DONE */
-static void ail_timer_4(void) { g_eax = (uint32_t)-1; g_esp += 4 + 4; }   /* no timer */
+
+/* Miles' timers. The sim's clock is one: a callback at 182 Hz (PIT divisor
+ * 6556) that counts ticks (MERCSW 0x1026A144), so with no timer the mission
+ * stood still, drawn but frozen. A timer's callbacks run on the game's thread,
+ * as many as are due, whenever it asks for the time or the keys (ail_pump):
+ * a Windows 95 timer interrupted the game at any instruction, so any point
+ * between two calls is one it could have hit. */
+static struct { uint32_t cb, user; double period_us, next_us; int on; } g_ail_timer[8];
+static double now_us(void) {
+    static LARGE_INTEGER f;
+    LARGE_INTEGER t;
+    if (!f.QuadPart) QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&t);
+    return (double)t.QuadPart * 1e6 / (double)f.QuadPart;
+}
+static void ail_pump(void) {
+    static int busy;
+    if (busy) return;   /* a callback that asks for the time */
+    busy = 1;
+    double now = now_us();
+    for (int i = 0; i < 8; i++) {
+        if (!g_ail_timer[i].on || g_ail_timer[i].period_us < 100) continue;
+        if (now - g_ail_timer[i].next_us > 500000) g_ail_timer[i].next_us = now;   /* half a second behind: skip it */
+        for (int n = 0; n < 200 && g_ail_timer[i].next_us <= now; n++) {
+            uint32_t esp = g_esp, a[1] = { g_ail_timer[i].user };
+            native32_call_guest(g_ail_timer[i].cb, 1, a);
+            g_esp = esp;
+            g_ail_timer[i].next_us += g_ail_timer[i].period_us;
+        }
+    }
+    busy = 0;
+}
+static void ail_register_timer(void) {   /* (callback) -> handle, or -1 */
+    int i = 0;
+    while (i < 8 && g_ail_timer[i].cb) i++;
+    if (i < 8) g_ail_timer[i].cb = ARG(0), g_ail_timer[i].period_us = 1e6 / 18.2, g_ail_timer[i].on = 0;
+    g_eax = i < 8 ? (uint32_t)i : (uint32_t)-1;
+    g_esp += 4 + 4;
+}
+#define AIL_T() (ARG(0) < 8 ? &g_ail_timer[ARG(0)] : NULL)
+static void ail_set_timer_period(void) {   /* (h, microseconds) */
+    if (AIL_T()) AIL_T()->period_us = ARG(1);
+    g_eax = 0, g_esp += 4 + 8;
+}
+static void ail_set_timer_divisor(void) {  /* (h, PIT divisor: 1193182 Hz / it) */
+    if (AIL_T()) AIL_T()->period_us = (ARG(1) ? ARG(1) : 65536) * 1e6 / 1193182.0;
+    g_eax = 0, g_esp += 4 + 8;
+}
+static void ail_set_timer_frequency(void) {   /* (h, Hz) */
+    if (AIL_T() && ARG(1)) AIL_T()->period_us = 1e6 / ARG(1);
+    g_eax = 0, g_esp += 4 + 8;
+}
+static void ail_set_timer_user(void) {     /* (h, user) -> the old one */
+    g_eax = AIL_T() ? AIL_T()->user : 0;
+    if (AIL_T()) AIL_T()->user = ARG(1);
+    g_esp += 4 + 8;
+}
+static void ail_start_timer(void) {
+    if (AIL_T()) AIL_T()->on = 1, AIL_T()->next_us = now_us() + AIL_T()->period_us;
+    g_eax = 0, g_esp += 4 + 4;
+}
+static void ail_stop_timer(void) { if (AIL_T()) AIL_T()->on = 0; g_eax = 0, g_esp += 4 + 4; }
+static void ail_release_timer(void) { if (AIL_T()) memset(AIL_T(), 0, sizeof g_ail_timer[0]); g_eax = 0, g_esp += 4 + 4; }
+static void shim_timeGetTime(void) { ail_pump(); g_eax = timeGetTime(); g_esp += 4; }
 /* AIL_file_read(name, dest): the whole file, in memory the game frees with
  * MEM_free_lock. */
 static void ail_file_read(void) {
@@ -573,6 +638,8 @@ static void smk_7(void) { g_eax = 0; g_esp += 4 + 28; }
 static void anet_zero(void) { g_eax = 0; g_esp += 4; }
 static void anet_fail(void) { g_eax = 1; g_esp += 4; }
 
+static void shim_SetWindowPos(void), shim_SetWindowLongA(void), shim_joyGetNumDevs(void), shim_joyGetDevCapsA(void),
+    shim_joyGetPosEx(void);
 static void shim_GetCursorPos(void), shim_SetCursorPos(void), shim_ScreenToClient(void),
     shim_ClientToScreen(void), shim_ClipCursor(void), shim_GetAsyncKeyState(void), shim_GetKeyState(void);
 
@@ -598,6 +665,9 @@ static native32_shim_t g_shims[] = {
     { "GetSystemMetrics", shim_GetSystemMetrics },
     { "DirectDrawCreate", shim_DirectDrawCreate },
     { "CreateWindowExA", shim_CreateWindowExA },
+    { "SetWindowPos", shim_SetWindowPos }, { "SetWindowLongA", shim_SetWindowLongA },
+    { "joyGetNumDevs", shim_joyGetNumDevs }, { "joyGetDevCapsA", shim_joyGetDevCapsA },
+    { "joyGetPosEx", shim_joyGetPosEx },
     { "DirectDrawEnumerateA", shim_DirectDrawEnumerateA },
     { "MessageBoxA", shim_MessageBoxA },
     { "__p__acmdln", shim___p__acmdln },
@@ -612,7 +682,11 @@ static native32_shim_t g_shims[] = {
     { "_AIL_midiOutOpen@12", ail_fail_12 },
     { "_AIL_sample_status@4", ail_status_4 },
     { "_AIL_sequence_status@4", ail_status_4 },
-    { "_AIL_register_timer@4", ail_timer_4 },
+    { "_AIL_register_timer@4", ail_register_timer }, { "_AIL_set_timer_period@8", ail_set_timer_period },
+    { "_AIL_set_timer_divisor@8", ail_set_timer_divisor }, { "_AIL_set_timer_frequency@8", ail_set_timer_frequency },
+    { "_AIL_set_timer_user@8", ail_set_timer_user }, { "_AIL_start_timer@4", ail_start_timer },
+    { "_AIL_stop_timer@4", ail_stop_timer }, { "_AIL_release_timer_handle@4", ail_release_timer },
+    { "timeGetTime", shim_timeGetTime },
     { "_FILE_read@8", ail_file_read },
     { "_MEM_free_lock@4", ail_mem_free },
     /* the rest of wail32 by argument bytes: filled in by bind_miles() */
@@ -825,22 +899,67 @@ static HWND game_window(void) {
 static volatile LONG g_cur_x = 320, g_cur_y = 240;
 static volatile DWORD g_vk_until[256];
 static int held(int vk) { return (int)(g_vk_until[vk & 0xFF] - GetTickCount()) > 0; }
+static int g_scripted;             /* --keys has input steps: the script is the only input */
+/* Played (no script): the real cursor, in the game's 640x480 (the picture's,
+ * however big the window is), and back. */
+static void client_scale(int* x0, int* y0, float* kx, float* ky) {   /* game = (client - x0) * k */
+    int ax = 300, ay = 300, bx = 400, by = 400;
+    if (gpu3d_ready()) {
+        gpu3d_to_game(&ax, &ay), gpu3d_to_game(&bx, &by);
+        *kx = (bx - ax) / 100.0f, *ky = (by - ay) / 100.0f;
+        *x0 = (int)(300 - ax / *kx), *y0 = (int)(300 - ay / *ky);
+    } else {
+        RECT c = { 0, 0, 640, 480 };
+        if (softdd_gpu_wnd) GetClientRect(softdd_gpu_wnd, &c);
+        *x0 = *y0 = 0, *kx = c.right > 0 ? 640.0f / c.right : 1, *ky = c.bottom > 0 ? 480.0f / c.bottom : 1;
+    }
+}
 static void shim_GetCursorPos(void) {
     POINT* p = (POINT*)(uintptr_t)ARG(0);
+    if (!g_scripted && softdd_gpu_wnd) {
+        POINT q;
+        int x0, y0;
+        float kx, ky;
+        GetCursorPos(&q);
+        ScreenToClient(softdd_gpu_wnd, &q);
+        client_scale(&x0, &y0, &kx, &ky);
+        g_cur_x = (LONG)((q.x - x0) * kx), g_cur_y = (LONG)((q.y - y0) * ky);
+    }
     if (p) p->x = g_cur_x, p->y = g_cur_y;
     g_eax = TRUE;
     g_esp += 4 + 1 * 4;
 }
-static void shim_SetCursorPos(void) { g_cur_x = (LONG)ARG(0), g_cur_y = (LONG)ARG(1); g_eax = TRUE; g_esp += 4 + 2 * 4; }
+static void shim_SetCursorPos(void) {
+    g_cur_x = (LONG)ARG(0), g_cur_y = (LONG)ARG(1);
+    if (!g_scripted && softdd_gpu_wnd && GetForegroundWindow() == softdd_gpu_wnd) {
+        int x0, y0;
+        float kx, ky;
+        client_scale(&x0, &y0, &kx, &ky);
+        POINT q = { (LONG)(x0 + g_cur_x / kx), (LONG)(y0 + g_cur_y / ky) };
+        ClientToScreen(softdd_gpu_wnd, &q);
+        SetCursorPos(q.x, q.y);
+    }
+    g_eax = TRUE;
+    g_esp += 4 + 2 * 4;
+}
 static void shim_ScreenToClient(void) { g_eax = TRUE; g_esp += 4 + 2 * 4; }
 static void shim_ClientToScreen(void) { g_eax = TRUE; g_esp += 4 + 2 * 4; }
 static void shim_ClipCursor(void) { g_eax = TRUE; g_esp += 4 + 1 * 4; }
+/* Played: the real keyboard, while the game's window is in front. */
+static int ours_in_front(void) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+    return pid == GetCurrentProcessId();
+}
 static void shim_GetAsyncKeyState(void) {
-    g_eax = held((int)ARG(0)) ? 0x8000u : 0;
+    int vk = (int)ARG(0);
+    ail_pump();
+    g_eax = g_scripted ? (held(vk) ? 0x8000u : 0) : ours_in_front() ? (uint16_t)GetAsyncKeyState(vk) : 0;
     g_esp += 4 + 1 * 4;
 }
 static void shim_GetKeyState(void) {
-    g_eax = held((int)ARG(0)) ? 0xFF80u : 0;
+    int vk = (int)ARG(0);
+    g_eax = g_scripted ? (held(vk) ? 0xFF80u : 0) : (uint16_t)GetKeyState(vk);
     g_esp += 4 + 1 * 4;
 }
 static void press(int vk, DWORD ms) { g_vk_until[vk & 0xFF] = GetTickCount() + ms; }
@@ -987,9 +1106,192 @@ static DWORD WINAPI watchdog(LPVOID unused) {
     return 0;
 }
 
+/* ---- the window and the pad (the remaster) -----------------------------------
+ * The launcher's window, which the shell and the sim both draw in, is handed
+ * to pcrecomp's presenter (present_attach): F10's menu, F11 and Alt+Enter,
+ * its place and the ini. gpu3d draws into it at its size, and the Hor+ view
+ * follows its shape. Under the presenter's procedure, ours: the window's new
+ * size for gpu3d (at the next present, on the game's thread), and the
+ * mouse's client points in the game's 640x480. Headless or --classic, the
+ * window is the game's as before. */
+static WNDPROC g_game_proc;
+static int g_attached;
+static int g_pad_on = 1;           /* [mw2] pad: the Xbox pad as the game's joystick */
+enum { ID_PAD = 1 };
+
+static LRESULT CALLBACK host_wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
+    switch (m) {
+    case WM_SIZE:
+        if (wp != SIZE_MINIMIZED) InterlockedExchange(&softdd_resized, 1);
+        break;
+    case WM_ERASEBKGND:
+        return 1;   /* the swap chain covers it */
+    case WM_MOUSEMOVE: case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_LBUTTONDBLCLK:
+    case WM_RBUTTONDOWN: case WM_RBUTTONUP: case WM_RBUTTONDBLCLK: case WM_MBUTTONDOWN: case WM_MBUTTONUP:
+        if (gpu3d_ready()) {
+            int x = (short)LOWORD(lp), y = (short)HIWORD(lp);
+            gpu3d_to_game(&x, &y);
+            lp = MAKELPARAM(x, y);
+        }
+        break;
+    }
+    return CallWindowProcA(g_game_proc, h, m, wp, lp);
+}
+
+static void mw2_menu(void* menu) {
+    AppendMenuA((HMENU)menu, MF_STRING | (g_pad_on ? MF_CHECKED : 0), ID_PAD, "Xbox pad");
+}
+static void mw2_command(int id) {
+    if (id == ID_PAD) g_pad_on ^= 1, present_ini_set_int("mw2", "pad", g_pad_on);
+}
+present_hooks present_title = {
+    .name = "MechWarrior 2", .section = "mw2", .shape_w = 16, .shape_h = 9,
+    .menu = mw2_menu, .command = mw2_command,
+};
+
 static void window_made(HWND w) {
     softdd_gpu_wnd = w;
     printf("[host] the game's window %p\n", (void*)w);
+    if (g_classic || g_headless) return;
+    /* the first client size: 16:9 at 85% of the work area's height (the
+     * presenter puts it back where it last was, or fullscreen) */
+    RECT wa, r;
+    SystemParametersInfoA(SPI_GETWORKAREA, 0, &wa, 0);
+    int ch = (wa.bottom - wa.top) * 85 / 100;
+    if (ch * 16 / 9 > (wa.right - wa.left) * 85 / 100) ch = (wa.right - wa.left) * 85 / 100 * 9 / 16;
+    SetRect(&r, 0, 0, ch * 16 / 9, ch);
+    AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
+    SetWindowLongA(w, GWL_STYLE, WS_OVERLAPPEDWINDOW | (GetWindowLongA(w, GWL_STYLE) & WS_VISIBLE));
+    SetWindowPos(w, HWND_NOTOPMOST, 0, 0, r.right - r.left, r.bottom - r.top, SWP_NOMOVE | SWP_FRAMECHANGED);
+    g_game_proc = (WNDPROC)SetWindowLongPtrA(w, GWLP_WNDPROC, (LONG_PTR)host_wndproc);
+    present_attach(w);
+    g_attached = softdd_window_owned = 1;
+    g_gpu3d.vsync = g_present.vsync;
+    GetClientRect(w, &r);
+    printf("[host] the window: %dx%d (F10 settings, F11 fullscreen)\n", (int)r.right, (int)r.bottom);
+}
+
+/* Once the presenter has the window, the game's own sizes, places and styles
+ * for it are not the window's: it is the player's. */
+static void shim_SetWindowPos(void) {
+    HWND h = (HWND)(uintptr_t)ARG(0);
+    g_eax = g_attached && h == softdd_gpu_wnd ? TRUE
+          : SetWindowPos(h, (HWND)(uintptr_t)ARG(1), (int)ARG(2), (int)ARG(3), (int)ARG(4), (int)ARG(5), ARG(6));
+    g_esp += 4 + 7 * 4;
+}
+static void shim_SetWindowLongA(void) {
+    HWND h = (HWND)(uintptr_t)ARG(0);
+    int i = (int)ARG(1);
+    if (g_attached && h == softdd_gpu_wnd && (i == GWL_STYLE || i == GWL_EXSTYLE)) g_eax = (uint32_t)GetWindowLongA(h, i);
+    else if (g_attached && h == softdd_gpu_wnd && i == GWL_WNDPROC) {   /* under ours */
+        g_eax = (uint32_t)(uintptr_t)g_game_proc;
+        g_game_proc = (WNDPROC)(uintptr_t)ARG(2);
+    } else g_eax = (uint32_t)SetWindowLongA(h, i, (LONG)ARG(2));
+    g_esp += 4 + 3 * 4;
+}
+
+/* The sim's controls are INPUTW.MAP, the text the shell's Cockpit Controls
+ * writes ("throttle { - joystick1 Throttle }"); the stock one has only the
+ * keyboard and the mouse. With the pad on, the sim reads it with the pad's
+ * lines after (pad_map: a copy beside the program), as if the Cockpit Controls
+ * had a joystick with a throttle and rudder. */
+static int pad_on_now(void);
+static const char* pad_map(const char* name) {
+    static char out[MAX_PATH];
+    static const char k_pad[] =
+        "\n# the remaster: an Xbox pad as the joystick (mechwarrior2-recomp's host)\n"
+        "legs_pan_delta {\n\t+ joystick1\tLeft/Right\n}\n"
+        "torso_tilt {\n\t- joystick1\tDown/Up\n}\n"
+        "torso_pan {\n\t- joystick1\tRudder\n}\n"
+        "throttle {\n\t- joystick1\tThrottle\n}\n"
+        "weapon_fire {\n\t+ joystick1\tButton1\n}\n"
+        "weapon_fire {\n\t+ joystick1\tButton8\n}\n"
+        "weapon_cycle {\n\t+ joystick1\tButton2\n}\n"
+        "advance_target {\n\t+ joystick1\tButton3\n}\n"
+        "target_reticle {\n\t+ joystick1\tButton4\n}\n"
+        "jumpjet_enabled {\n\t+ joystick1\tButton6\n}\n";
+    size_t n = name ? strlen(name) : 0;
+    if (n < 10 || _stricmp(name + n - 10, "inputw.map") || !pad_on_now()) return name;
+    FILE* in = fopen(name, "rb");
+    if (!in) return name;
+    GetModuleFileNameA(NULL, out, MAX_PATH);
+    char* sl = strrchr(out, '\\');
+    lstrcpyA(sl ? sl + 1 : out, "mw2recomp-inputw.map");
+    FILE* o = fopen(out, "wb");
+    if (!o) { fclose(in); return name; }
+    char buf[4096];
+    size_t k;
+    while ((k = fread(buf, 1, sizeof buf, in)) > 0) fwrite(buf, 1, k, o);
+    fputs(k_pad, o);
+    fclose(in), fclose(o);
+    printf("[pad] the sim's controls: %s and the pad's (%s)\n", name, out);
+    return out;
+}
+
+/* The pad as the game's joystick (winmm's joy* API, which the shell and the
+ * sim read): the left stick steers (X) and its up and down move the throttle
+ * (Z, which stays where it is left, as a throttle lever does; LB is all
+ * stop), the right stick twists the torso (R) and pitches it (Y). The
+ * buttons are A, B, X, Y, LB, RB, the triggers, Back and Start: 1-10. */
+extern int present_pad_on;         /* the presenter's: --no-pad */
+static float g_throttle;           /* -1 full reverse .. 1 full ahead */
+static int pad_on_now(void) { return g_pad_on && present_pad_on && !g_scripted && !g_classic; }
+/* The pad's state; with it away (unplugged, the window behind), released. */
+static int pad_now(present_pad* p) {
+    if (!pad_on_now()) return 0;
+    if (!present_pad_read(p)) memset(p, 0, sizeof *p);
+    return 1;
+}
+static uint32_t axis(float v) {    /* -1..1 -> 0..65535 */
+    if (v < -1) v = -1;
+    if (v > 1) v = 1;
+    return (uint32_t)((v + 1) * 32767.5f);
+}
+#define JOYLOG(...) do { static int n_; if (n_ < 6 && getenv("MW2_JOYLOG")) n_++, printf(__VA_ARGS__); } while (0)
+static void shim_joyGetNumDevs(void) { JOYLOG("[joy] joyGetNumDevs\n"); g_eax = 16; g_esp += 4; }
+static void shim_joyGetDevCapsA(void) {
+    JOYCAPSA* c = (JOYCAPSA*)(uintptr_t)ARG(1);
+    present_pad p;
+    JOYLOG("[joy] joyGetDevCapsA(%u, size %u)\n", ARG(0), ARG(2));
+    uint32_t id = ARG(0), size = ARG(2);
+    g_esp += 4 + 3 * 4;
+    if (id != 0 || !c || size < sizeof *c || !pad_now(&p)) { g_eax = JOYERR_UNPLUGGED; return; }
+    memset(c, 0, sizeof *c);
+    c->wMid = 0x045E, c->wPid = 0x028E;   /* Microsoft, Xbox 360 controller */
+    strcpy(c->szPname, "Xbox controller");
+    c->wXmax = c->wYmax = c->wZmax = c->wRmax = c->wUmax = c->wVmax = 65535;
+    c->wNumButtons = 10, c->wMaxButtons = 32, c->wNumAxes = 4, c->wMaxAxes = 6;
+    c->wPeriodMin = 10, c->wPeriodMax = 1000;
+    c->wCaps = JOYCAPS_HASZ | JOYCAPS_HASR;
+    g_eax = JOYERR_NOERROR;
+}
+static void shim_joyGetPosEx(void) {
+    JOYINFOEX* j = (JOYINFOEX*)(uintptr_t)ARG(1);
+    present_pad p;
+    static DWORD last;
+    JOYLOG("[joy] joyGetPosEx(%u, flags %X)\n", ARG(0), j ? (unsigned)j->dwFlags : 0);
+    uint32_t id = ARG(0);
+    g_esp += 4 + 2 * 4;
+    if (id != 0 || !j || !pad_now(&p)) { g_eax = JOYERR_UNPLUGGED; return; }
+    DWORD now = GetTickCount();
+    float dt = last && now - last < 200 ? (now - last) / 1000.0f : 0;
+    last = now;
+    if (fabsf(p.ly) > 0.2f) g_throttle -= p.ly * dt;   /* y is down: up is ahead, full in a second */
+    if (g_throttle > 1) g_throttle = 1;
+    if (g_throttle < -1) g_throttle = -1;
+    if (p.buttons & PRESENT_PAD_LB) g_throttle = 0;
+    j->dwXpos = axis(p.lx), j->dwYpos = axis(p.ry), j->dwZpos = axis(-g_throttle), j->dwRpos = axis(p.rx);
+    j->dwUpos = j->dwVpos = 32767;
+    static const unsigned bit[] = { PRESENT_PAD_A, PRESENT_PAD_B, PRESENT_PAD_X, PRESENT_PAD_Y, PRESENT_PAD_LB,
+                                    PRESENT_PAD_RB, 0, 0, PRESENT_PAD_BACK, PRESENT_PAD_START };
+    j->dwButtons = 0;
+    for (int i = 0; i < 10; i++) if (p.buttons & bit[i]) j->dwButtons |= 1u << i;
+    if (p.lt > 0.5f) j->dwButtons |= 1u << 6;
+    if (p.rt > 0.5f) j->dwButtons |= 1u << 7;
+    j->dwButtonNumber = 0;
+    for (DWORD b = j->dwButtons; b; b &= b - 1) j->dwButtonNumber++;
+    j->dwPOV = JOY_POVCENTERED;
+    g_eax = JOYERR_NOERROR;
 }
 
 /* ---- Hor+ ------------------------------------------------------------------
@@ -1072,9 +1374,12 @@ int main(int argc, char** argv) {
             if (!GetEnvironmentVariableA("PCRECOMP_MUTE", NULL, 0)) SetEnvironmentVariableA("PCRECOMP_MUTE", "1");
             if ((rc = native32_headless()) >= 0) return rc;
         }
+    present_load_settings();   /* the ini beside the program; the command line wins */
+    g_pad_on = present_ini_int("mw2", "pad", 1) != 0;
     for (int i = 1; i < argc; i++) {
         int n = recomp_trace_arg(argc, argv, i);
         if (n) { i += n - 1; continue; }
+        if (present_arg(argc, argv, &i)) continue;   /* --fullscreen, --windowed, --vsync 0|1, --no-pad */
         if (!strcmp(argv[i], "--run")) run = 1;
         else if (!strcmp(argv[i], "--sound")) sound = 1;
         else if (!strcmp(argv[i], "--headless")) g_headless = softdd_headless = 1;
@@ -1106,13 +1411,17 @@ int main(int argc, char** argv) {
                    "       [--native-trace] [--callbacks] [-- launcher arguments]\n"
                    "  --classic   the original: software 3D at 640x480\n"
                    "  --res WxH   headless (offscreen): the picture's size (1920x1080)\n"
-                   "  --wide X    Hor+: the 3D X times as wide as 4:3 (1: 4:3; default: the picture's shape)\n",
+                   "  --wide X    Hor+: the 3D X times as wide as 4:3 (1: 4:3; default: the picture's shape)\n"
+                   "  --fullscreen --windowed --vsync 0|1 --no-pad   the window (F10 settings, F11 fullscreen)\n",
                    argv[0], MW2_TITLE, MW2_TITLE);
             recomp_trace_help();
             return argv[i][1] == 'h' || argv[i][2] == 'h' ? 0 : 1;
         }
     }
     d3d5_gpu = !g_classic;   /* the remaster draws its 3D on the GPU; --classic is the original's software */
+    for (int i = 0; i < g_nsteps; i++) g_scripted |= g_steps[i].move || g_steps[i].vk;
+    g_scripted |= g_headless;   /* a private desktop has no real input */
+    if (!g_classic && !g_headless) present_dpi_aware();   /* the window's real pixels */
     if (g_classic) d3d5_wide = 1;
     d3d5_on_frame = hor_frame;
     GetFullPathNameA(game, MAX_PATH, g_disc, NULL);

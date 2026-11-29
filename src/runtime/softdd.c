@@ -295,15 +295,22 @@ static void write_compare(Surf* front, const Surf* shadow) {
     gpu3d_shot(p);
 }
 
+static double g_present_ms;   /* time spent in gpu3d_present (the swap chain's Present with it) */
+volatile LONG softdd_resized;   /* the window's client area changed (the host's WM_SIZE) */
 static void gpu_present(Surf* s) {
     uint32_t pal[256];
+    if (InterlockedExchange(&softdd_resized, 0)) gpu3d_resize();
     const Surf* shadow = d3d5_compare_shadow();
     if (shadow && s->bpp == 16) write_compare(s, shadow);
     PALETTEENTRY* e = s->bpp == 8 ? screen_palette() : NULL;
     if (e) for (int i = 0; i < 256; i++) pal[i] = (uint32_t)e[i].peRed << 16 | (uint32_t)e[i].peGreen << 8 | e[i].peBlue;
     gpu3d_image img = { s->bits, s->w, s->h, s->pitch, s->bpp, s->rmask, s->gmask, s->bmask, 0, e ? pal : NULL, 0, 0, 0 };
     gpu3d_view(s->w, s->h, d3d5_wide);
+    LARGE_INTEGER f, a, b;
+    QueryPerformanceFrequency(&f), QueryPerformanceCounter(&a);
     gpu3d_present(&img, d3d5_frame_3d() && s->bpp == 16 ? (int)KEY16 : -1);
+    QueryPerformanceCounter(&b);
+    g_present_ms += (double)(b.QuadPart - a.QuadPart) * 1000.0 / (double)f.QuadPart;
     d3d5_frame_done();
 }
 static void write_shot(Surf* s) {
@@ -323,13 +330,14 @@ static void write_shot(Surf* s) {
 static void fps_log(LONG n) {
     static DWORD t0;
     static LONG n0;
-    static double draw0;
+    static double draw0, pres0;
     DWORD t = GetTickCount();
-    if (!t0) { t0 = t, n0 = n, draw0 = d3d5_draw_ms; return; }
+    if (!t0) { t0 = t, n0 = n, draw0 = d3d5_draw_ms, pres0 = g_present_ms; return; }
     if (t - t0 < 5000) return;
-    fprintf(stderr, "[fps] %.1f a second (frames %ld-%ld), drawing %.0f ms a frame\n",
-            (n - n0) * 1000.0 / (t - t0), n0, n, n > n0 ? (d3d5_draw_ms - draw0) / (n - n0) : 0.0);
-    t0 = t, n0 = n, draw0 = d3d5_draw_ms;
+    fprintf(stderr, "[fps] %.1f a second (frames %ld-%ld), drawing %.0f ms a frame, presenting %.0f\n",
+            (n - n0) * 1000.0 / (t - t0), n0, n, n > n0 ? (d3d5_draw_ms - draw0) / (n - n0) : 0.0,
+            n > n0 ? (g_present_ms - pres0) / (n - n0) : 0.0);
+    t0 = t, n0 = n, draw0 = d3d5_draw_ms, pres0 = g_present_ms;
 }
 
 static void present(Surf* s) {

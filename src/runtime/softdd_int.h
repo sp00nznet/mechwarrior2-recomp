@@ -45,6 +45,7 @@ int  softdd_gpu_open(void);              /* gpu3d on the game's window (offscree
 extern HWND softdd_gpu_wnd;              /* the game's window (the host's CreateWindowExA) */
 extern int  softdd_gpu_w, softdd_gpu_h;  /* headless: the offscreen picture's size */
 extern int  softdd_window_owned;         /* the presenter places the window: softdd leaves it alone */
+extern volatile LONG softdd_resized;     /* set: gpu3d follows the window's new size at the next present */
 
 /* d3d5.c: Direct3D (DirectX 5) over these surfaces. softdd hands it the
  * QueryInterface calls it does not answer itself. */
