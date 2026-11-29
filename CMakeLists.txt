@@ -26,6 +26,9 @@ endif()
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
 set(PCRECOMP "${CMAKE_SOURCE_DIR}/../tools" CACHE PATH "pcrecomp checkout")
+# The lifted C optimised: the sim is the frame rate (33 -> 40 fps at 1920x1080 on the
+# RX 6700 testbox), for a minute more of compiling. -DPCRECOMP_GEN_OPT=OFF for quick builds.
+set(PCRECOMP_GEN_OPT ON CACHE BOOL "optimise the generated C")
 include(${PCRECOMP}/cmake/pcrecomp_gen.cmake)
 include(${PCRECOMP}/cmake/pcrecomp_gpu3d.cmake)
 include(${PCRECOMP}/cmake/pcrecomp_present.cmake)

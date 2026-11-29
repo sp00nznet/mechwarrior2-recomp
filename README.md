@@ -60,9 +60,11 @@ over, the game does not.
 
 **v0.2.0-dev.** All three games lift with 0 errors. *MechWarrior 2*
 runs from its title screen through Instant Action into a mission, in the 3D
-cockpit. The game's own Direct3D renderer draws it on the GPU (Direct3D 11) at
-any resolution, widescreen as Hor+, at about 50 frames a second at 1920x1080.
-The original draws it in software at 640x480 and 3 to 4 frames a second.
+cockpit, with its HUD. The game's own Direct3D renderer draws it on the GPU
+(Direct3D 11) at any resolution, widescreen as Hor+, at about 40 frames a
+second at 1920x1080. It plays in a window with the presenter's F10 menu and
+fullscreen, from the real mouse and keyboard or an Xbox pad. The original
+draws it in software at 640x480 and 2.6 frames a second.
 *Ghost Bear's Legacy* reaches its pilot roster and *Mercenaries* its title
 screen.
 
@@ -74,8 +76,7 @@ screen.
 | Imports bound | 600, 0 unresolved | builds and binds | builds and binds |
 | Furthest point | **a mission, in the cockpit** | Sibko roster (shell) | title screen |
 
-What is missing is in [ROADMAP.md](ROADMAP.md): the cockpit HUD is
-not drawn yet, the window has no presenter (F11, the F10 menu, the pad) yet, there is no sound (Miles is silenced) or music (the CD audio
+What is missing is in [ROADMAP.md](ROADMAP.md): there is no sound (Miles is silenced) or music (the CD audio
 answers but plays nothing), and cutscenes are skipped (no Smacker decoder yet).
 
 ## What the remaster adds
@@ -85,12 +86,21 @@ Every addition is on by default; `--classic` gives the original.
 - **The 3D on the GPU.** The sim's Direct3D 5 triangles are drawn with Direct3D
   11 through pcrecomp's `gpu3d` at the size of the picture. It uses 4x MSAA and
   16x anisotropic filtering over mipmaps (`--msaa N`, `--filter game|...`).
-  Measured at about 50 frames a second at 1920x1080 on an RX 6700; the
-  software path managed 3 to 4.
+  Measured at about 40 frames a second at 1920x1080 on an RX 6700, offscreen
+  (the sim is the limit); the software path manages 2.6.
 - **Hor+.** A wider picture shows more to the sides. The sim's culling and
   the renderer's clipping are widened to match, so mountains off
   the 4:3 edges are drawn. `--wide X` sets the factor, and `--wide 1` gives
   4:3.
+- **The window, the mouse, the keyboard and the pad.** The window is
+  pcrecomp's presenter's: F10's settings menu, F11 or Alt+Enter for
+  fullscreen, its place remembered in `mw2recomp.ini`. The real mouse and
+  keyboard are read. An Xbox pad is the game's joystick: the left stick steers
+  and works the throttle, the right stick twists and tilts the torso, and A
+  fires.
+- **The sim's clock and its HUD.** Miles' timers run, so the mission moves and
+  the cockpit HUD is drawn. Both stood still while every Miles call answered
+  nothing.
 - **A same-frame check.** `--keys "...,60:cmp=F"` draws one frame with both
   renderers (`F-soft.bmp`, `F-gpu.bmp`).
 
@@ -99,9 +109,13 @@ How it works, what the game asks of Direct3D, and how it was measured:
 
 | Original (software, 640x480) | Remaster (GPU, the same frame) |
 |---|---|
-| ![software](docs/screenshots/cockpit.png) | ![GPU](docs/screenshots/compare-gpu.png) |
+| ![software](docs/screenshots/compare-soft.png) | ![GPU](docs/screenshots/compare-gpu.png) |
 
 ![21:9 at 2560x1080](docs/screenshots/cockpit-2560x1080.png)
+
+| In a window, F11 to fullscreen | F10's menu |
+|---|---|
+| ![fullscreen](docs/screenshots/window-fullscreen.png) | ![menu](docs/screenshots/window-menu.png) |
 
 ## Screenshots
 
@@ -145,7 +159,11 @@ build\mw2recomp.exe --run --headless        on a private desktop of its own, mut
   --res WxH                                 headless: the picture's size (1920x1080)
   --wide X                                  Hor+ factor (default: the picture's shape; 1: 4:3)
   --msaa N   --filter game|nearest|bilinear|trilinear|anisotropic
+  --fullscreen   --windowed   --vsync 0|1   --no-pad
 ```
+
+Played, the window takes F10 (settings), F11 and Alt+Enter (fullscreen). The
+pad's buttons are in [docs/remaster.md](docs/remaster.md).
 
 `CD_DRIVE=E` uses a real drive (your disc, or a mounted image) instead of the
 disc tree in `game\`.
