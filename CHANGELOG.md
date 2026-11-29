@@ -7,7 +7,7 @@ All notable changes. Format: [Keep a Changelog](https://keepachangelog.com/en/1.
 ### Added
 
 - **The 3D on the GPU.** `d3d5.c` hands the sim's Direct3D 5 `DrawPrimitive`
-  triangles to pcrecomp's `gpu3d` (Direct3D 11, needs pcrecomp#223). They are
+  triangles to pcrecomp's `gpu3d` (Direct3D 11, pcrecomp#223). They are
   drawn at the size of the picture, with 4x MSAA and 16x anisotropic
   filtering, and the sim's 2D is composited over them. About 50 frames a
   second at 1920x1080 on an RX 6700; the software path managed 3 to 4.

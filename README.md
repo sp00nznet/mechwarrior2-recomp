@@ -7,9 +7,8 @@ builds, from their shipping executables and DLLs to native C. Each game builds
 from your own disc into its own `mw2recomp.exe`, `gblrecomp.exe` or
 `mercsrecomp.exe`.
 
-Built on the [pcrecomp](https://github.com/sp00nznet/pcrecomp) toolchain:
-its branch `runtime-gpu3d` (pcrecomp#223, the GPU renderer) until that is
-merged, then main. The family: the first MechWarrior (1989, DOS) is recompiled in
+Built on the [pcrecomp](https://github.com/sp00nznet/pcrecomp) toolchain
+(main, from pcrecomp#223: the GPU renderer, `runtime/gpu3d`). The family: the first MechWarrior (1989, DOS) is recompiled in
 [mechwarrior1-recomp](https://github.com/sp00nznet/mechwarrior1-recomp), and
 MechWarrior 3 in [mechwarrior3-recomp](https://github.com/sp00nznet/mechwarrior3-recomp).
 
@@ -25,7 +24,7 @@ is in this repository or downloaded for you.
 Prerequisites: **Python 3.10+** with `pefile`, `capstone`, `unicorn` and
 `Pillow`, **Visual Studio 2022** (or its Build Tools) with *Desktop development
 with C++*, **CMake 3.20+** and **Ninja**, and pcrecomp beside this
-folder as `tools` (branch `runtime-gpu3d` until pcrecomp#223 is merged):
+folder as `tools`:
 
 ```
 somewhere\mechwarrior2-recomp\
@@ -36,7 +35,7 @@ somewhere\tools\              <- pcrecomp
 
 ```bat
 :: 0. the toolkit
-git clone -b runtime-gpu3d https://github.com/sp00nznet/pcrecomp ..\tools
+git clone https://github.com/sp00nznet/pcrecomp ..\tools
 py -3 -m pip install --user pefile capstone unicorn pillow
 
 :: 1. your discs -> game\MW2, game\GBL, game\MERCS (+ the installed layout and
