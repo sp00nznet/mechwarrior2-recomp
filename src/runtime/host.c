@@ -39,6 +39,7 @@
 #include <ctype.h>
 
 #include "native32.h"
+#include <math.h>
 #include "recomp_trace.h"
 #include "softdd.h"
 #include "softdd_int.h"
@@ -996,21 +997,63 @@ static void window_made(HWND w) {
  * polygon to a 2D clip rect: x0, bottom, x1, top as floats at DX5DRAW
  * 0x10614C70, set when its device is made (0..640) and by SetState(15,
  * &rect), which only a view smaller than the screen calls. Widened by
- * g_hor_extra pixels each side, the polygons that cross the 4:3 edges keep
- * their outer parts, and gpu3d draws them into the wider picture. */
+ * (wide - 1) x 320 pixels each side, the polygons that cross the 4:3 edges
+ * keep their outer parts, and gpu3d draws them into the wider picture.
+ * d3d5_wide is the frame's: --wide, or as wide as the picture's shape. */
 void sub_106014F0(void);           /* DX5DRAW's SetState, lifted */
-static float g_hor_extra;          /* game pixels added each side: (wide - 1) * 320 */
+#define HOR_EXTRA ((d3d5_wide - 1) * 320)
 #define DX5_CLIP 0x10614C70u
+
+/* The sim's culling. MW2's camera (*0x1029E954) keeps a zoom (+0x18: 1 over
+ * tan of half its field of view), from which sub_1026AB1A works out the
+ * projection's scales (+0x94 = half width x zoom ...) and the side planes'
+ * length (+0xA8 = sqrt(1 + zoom^2)). The culling functions the sim calls
+ * through a pointer (0x1029E9B0: 0x1026B02B, 0x1026B25C, 0x1026B430) cull an
+ * object by zoom x |x| - z against its radius x +0xA8, so whatever is wholly
+ * outside 4:3 was never drawn. Around each of them the zoom is the wider
+ * view's (zoom / wide) and given back after: the culling sees the Hor+ view,
+ * and the projection, made before, stays the game's. */
+#define MW2_CAM 0x1029E954u
+static const uint32_t g_cull_va[3] = { 0x1026B02Bu, 0x1026B25Cu, 0x1026B430u };
+static recomp_func_t g_cull_fn[3];
+static void cull_wide(int k) {
+    static int depth;
+    uint32_t cam = MEM32(MW2_CAM);
+    static long n[3];
+    if (getenv("MW2_HORLOG") && (++n[k] == 1 || n[k] % 20000 == 0)) printf("[hor+] culling %d: %ld calls\n", k, n[k]);
+    if (!cam || depth || d3d5_wide <= 1) { g_cull_fn[k](); return; }
+    float z = MEMF(cam + 0x18), p = MEMF(cam + 0xA8), w = z / d3d5_wide;
+    MEMF(cam + 0x18) = w, MEMF(cam + 0xA8) = sqrtf(1 + w * w);
+    depth++;
+    g_cull_fn[k]();
+    depth--;
+    MEMF(cam + 0x18) = z, MEMF(cam + 0xA8) = p;
+}
+static void hook_cull0(void) { cull_wide(0); }
+static void hook_cull1(void) { cull_wide(1); }
+static void hook_cull2(void) { cull_wide(2); }
+static void hor_culling(void) {    /* MW2's sim only: GBL's and Mercenaries' are elsewhere */
+    static const recomp_func_t hooks[3] = { hook_cull0, hook_cull1, hook_cull2 };
+    if (strcmp(MW2_TITLE, "MW2") || g_classic) return;
+    for (int k = 0; k < 3; k++) {
+        if (memcmp((const void*)(uintptr_t)g_cull_va[k], "\x55\x8B\xEC", 3) || !(g_cull_fn[k] = recomp_lookup(g_cull_va[k]))) {
+            fprintf(stderr, "[hor+] the sim's culling is not where it was: 4:3's\n");
+            return;
+        }
+    }
+    for (int k = 0; k < 3; k++) native32_replace(g_cull_va[k], hooks[k]);
+}
+
 static void hor_frame(void) {      /* d3d5.c, at each frame's first 3D */
     float* r = (float*)(uintptr_t)DX5_CLIP;
-    if (r[0] <= 0 && r[2] >= 639) r[0] = -g_hor_extra, r[2] = 640 + g_hor_extra;   /* the screen's rect, not a panel's */
+    if (r[0] <= 0 && r[2] >= 639) r[0] = -HOR_EXTRA, r[2] = 640 + HOR_EXTRA;   /* the screen's rect, not a panel's */
 }
 static void hook_SetState(void) {
     if (ARG(0) == 15 && ARG(1)) {
         float* r = (float*)(uintptr_t)ARG(1);
         static int logged;
         if (logged < 12 && getenv("MW2_HORLOG")) logged++, printf("[hor+] clip rect %.1f %.1f %.1f %.1f\n", r[0], r[1], r[2], r[3]);
-        if (g_hor_extra > 0 && r[0] <= 0 && r[2] >= 639) r[0] -= g_hor_extra, r[2] += g_hor_extra;   /* the main view, not a HUD panel's */
+        if (d3d5_wide > 1 && r[0] <= 0 && r[2] >= 639) r[0] -= HOR_EXTRA, r[2] += HOR_EXTRA;   /* the main view, not a HUD panel's */
     }
     sub_106014F0();
 }
@@ -1059,15 +1102,18 @@ int main(int argc, char** argv) {
         } else {
             printf("usage: %s [--run] [--headless] [--sound] [--keys SCRIPT] [--watchdog S]\n"
                    "       [--frames N] [--files] [--game game\\%s] [--rebased work\\%s\\rebased]\n"
-                   "       [--native-trace] [--callbacks] [-- launcher arguments]\n",
+                   "       [--classic] [--res WxH] [--wide X] [--msaa N] [--filter game|nearest|bilinear|trilinear|anisotropic]\n"
+                   "       [--native-trace] [--callbacks] [-- launcher arguments]\n"
+                   "  --classic   the original: software 3D at 640x480\n"
+                   "  --res WxH   headless (offscreen): the picture's size (1920x1080)\n"
+                   "  --wide X    Hor+: the 3D X times as wide as 4:3 (1: 4:3; default: the picture's shape)\n",
                    argv[0], MW2_TITLE, MW2_TITLE);
             recomp_trace_help();
             return argv[i][1] == 'h' || argv[i][2] == 'h' ? 0 : 1;
         }
     }
     d3d5_gpu = !g_classic;   /* the remaster draws its 3D on the GPU; --classic is the original's software */
-    if (d3d5_wide < 1 || g_classic) d3d5_wide = 1;
-    g_hor_extra = (d3d5_wide - 1) * 320;
+    if (g_classic) d3d5_wide = 1;
     d3d5_on_frame = hor_frame;
     GetFullPathNameA(game, MAX_PATH, g_disc, NULL);
     _snprintf(g_install, sizeof g_install - 1, "%s\\install", g_disc);
@@ -1093,6 +1139,7 @@ int main(int argc, char** argv) {
     }
     bind_miles();
     native32_replace(0x106014F0u, hook_SetState);   /* DX5DRAW's SetState: Hor+'s clip rect (the same plugin on all three discs) */
+    hor_culling();
     int missing = 0;
     for (int i = 0; i < NMODULES; i++) missing += native32_bind(g_modules[i].base, g_shims, g_nshims);
     if (missing) fprintf(stderr, "warning: %d imports unresolved\n", missing);

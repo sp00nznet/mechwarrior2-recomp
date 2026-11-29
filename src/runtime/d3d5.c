@@ -436,7 +436,8 @@ static double now_ms(void) {
  * after (text, the HUD) is the 2D over it, and softdd's present composites
  * the three. */
 int d3d5_gpu;
-float d3d5_wide = 1.0f;
+float d3d5_wide;   /* the frame's Hor+; 0 at the start: as wide as the picture's shape (--wide sets it) */
+static float g_wide_set = -1;   /* --wide's, or 0: the picture's shape */
 void (*d3d5_on_frame)(void);   /* the host's, at each frame's first 3D (Hor+'s clip rect) */
 static int g_began;
 static int g_compare_frame;
@@ -479,6 +480,9 @@ static int begin_gpu(Dev* d) {
     if (!t || t->bpp != 16 || !softdd_gpu_open()) return 0;
     if (g_began) return 1;
     g_began = 1;
+    if (g_wide_set < 0) g_wide_set = d3d5_wide;
+    d3d5_wide = g_wide_set >= 1 ? g_wide_set : gpu3d_wide_max();   /* the window's shape can change */
+    if (d3d5_wide < 1) d3d5_wide = 1;
     if (d3d5_on_frame) d3d5_on_frame();
     gpu3d_view(t->w, t->h, d3d5_wide);
     gpu3d_image under = { t->bits, t->w, t->h, t->pitch, 16, t->rmask, t->gmask, t->bmask, 0, NULL, 0, 0, 0 };
@@ -563,6 +567,17 @@ static int gpu_draw(Dev* d, DWORD prim, const D3DTLVERTEX* v, DWORD nv, const WO
     }
     gpu3d_state st;
     gpu_state(d, &st);
+    if (d3d5_wide > 1) {   /* Hor+: a fill of the whole view (the sky's colour behind the sky) reaches the wider edges */
+        float w = (float)d->target->w, e = (d3d5_wide - 1) * w / 2;
+        DWORD i = 0;
+        while (i < nv && v[i].rhw < 1e-6f && (v[i].sx == 0 || v[i].sx == w)) i++;
+        if (i == nv && nv <= 64) {
+            static D3DTLVERTEX wv[64];
+            memcpy(wv, v, nv * sizeof *v);
+            for (i = 0; i < nv; i++) wv[i].sx = wv[i].sx == 0 ? -e : w + e;
+            v = wv;
+        }
+    }
     gpu3d_triangles((const gpu3d_vertex*)v, (int)nv, ib, (int)(nt * 3), &st);
     d->draws++, d->tris += (long)nt;
     if (g_compare_frame) {   /* the same triangles, in software, into the shadow */

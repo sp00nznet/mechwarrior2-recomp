@@ -7,12 +7,13 @@ builds, from their shipping executables and DLLs to native C. Each game builds
 from your own disc into its own `mw2recomp.exe`, `gblrecomp.exe` or
 `mercsrecomp.exe`.
 
-Built on the [pcrecomp](https://github.com/sp00nznet/pcrecomp) toolchain
-(main, from pcrecomp#212). The family: the first MechWarrior (1989, DOS) is recompiled in
+Built on the [pcrecomp](https://github.com/sp00nznet/pcrecomp) toolchain:
+its branch `runtime-gpu3d` (pcrecomp#223, the GPU renderer) until that is
+merged, then main. The family: the first MechWarrior (1989, DOS) is recompiled in
 [mechwarrior1-recomp](https://github.com/sp00nznet/mechwarrior1-recomp), and
 MechWarrior 3 in [mechwarrior3-recomp](https://github.com/sp00nznet/mechwarrior3-recomp).
 
-![In the cockpit](docs/screenshots/cockpit.png)
+![In the cockpit, on the GPU at 1920x1080, Hor+](docs/screenshots/cockpit-1080p.png)
 
 ## Getting Started
 
@@ -23,8 +24,8 @@ is in this repository or downloaded for you.
 
 Prerequisites: **Python 3.10+** with `pefile`, `capstone`, `unicorn` and
 `Pillow`, **Visual Studio 2022** (or its Build Tools) with *Desktop development
-with C++*, **CMake 3.20+** and **Ninja**, and pcrecomp (main) beside this
-folder as `tools`:
+with C++*, **CMake 3.20+** and **Ninja**, and pcrecomp beside this
+folder as `tools` (branch `runtime-gpu3d` until pcrecomp#223 is merged):
 
 ```
 somewhere\mechwarrior2-recomp\
@@ -35,7 +36,7 @@ somewhere\tools\              <- pcrecomp
 
 ```bat
 :: 0. the toolkit
-git clone https://github.com/sp00nznet/pcrecomp ..\tools
+git clone -b runtime-gpu3d https://github.com/sp00nznet/pcrecomp ..\tools
 py -3 -m pip install --user pefile capstone unicorn pillow
 
 :: 1. your discs -> game\MW2, game\GBL, game\MERCS (+ the installed layout and
@@ -58,9 +59,11 @@ over, the game does not.
 
 ## Status
 
-**v0.1.0-dev, bring-up.** All three games lift with 0 errors. *MechWarrior 2*
+**v0.2.0-dev.** All three games lift with 0 errors. *MechWarrior 2*
 runs from its title screen through Instant Action into a mission, in the 3D
-cockpit, drawn by the game's own Direct3D renderer on a software Direct3D.
+cockpit. The game's own Direct3D renderer draws it on the GPU (Direct3D 11) at
+any resolution, widescreen as Hor+, at about 50 frames a second at 1920x1080.
+The original draws it in software at 640x480 and 3 to 4 frames a second.
 *Ghost Bear's Legacy* reaches its pilot roster and *Mercenaries* its title
 screen.
 
@@ -72,9 +75,34 @@ screen.
 | Imports bound | 600, 0 unresolved | builds and binds | builds and binds |
 | Furthest point | **a mission, in the cockpit** | Sibko roster (shell) | title screen |
 
-What is missing is in [docs/bringup.md](docs/bringup.md): the cockpit HUD is
-not drawn yet, there is no sound (Miles is silenced) or music (the CD audio
+What is missing is in [ROADMAP.md](ROADMAP.md): the cockpit HUD is
+not drawn yet, the window has no presenter (F11, the F10 menu, the pad) yet, there is no sound (Miles is silenced) or music (the CD audio
 answers but plays nothing), and cutscenes are skipped (no Smacker decoder yet).
+
+## What the remaster adds
+
+Every addition is on by default; `--classic` gives the original.
+
+- **The 3D on the GPU.** The sim's Direct3D 5 triangles are drawn with Direct3D
+  11 through pcrecomp's `gpu3d` at the size of the picture. It uses 4x MSAA and
+  16x anisotropic filtering over mipmaps (`--msaa N`, `--filter game|...`).
+  Measured at about 50 frames a second at 1920x1080 on an RX 6700; the
+  software path managed 3 to 4.
+- **Hor+.** A wider picture shows more to the sides. The sim's culling and
+  the renderer's clipping are widened to match, so mountains off
+  the 4:3 edges are drawn. `--wide X` sets the factor, and `--wide 1` gives
+  4:3.
+- **A same-frame check.** `--keys "...,60:cmp=F"` draws one frame with both
+  renderers (`F-soft.bmp`, `F-gpu.bmp`).
+
+How it works, what the game asks of Direct3D, and how it was measured:
+[docs/remaster.md](docs/remaster.md).
+
+| Original (software, 640x480) | Remaster (GPU, the same frame) |
+|---|---|
+| ![software](docs/screenshots/cockpit.png) | ![GPU](docs/screenshots/compare-gpu.png) |
+
+![21:9 at 2560x1080](docs/screenshots/cockpit-2560x1080.png)
 
 ## Screenshots
 
@@ -99,7 +127,8 @@ The launcher is unpacked by emulating Shrinker's stub headless
 (pcrecomp `tools/drm/emu_unpack.py --stop-at`); the four modules are rebased
 apart and lifted as one program per game. The host answers DirectDraw with
 softdd (the 640x480 modes in a window, the desktop untouched), Direct3D 5 with
-`d3d5.c` over a software rasterizer (`raster.c`, from the GTA2 recomp), and
+`d3d5.c` on pcrecomp's `gpu3d` (Direct3D 11), or with `--classic` over a
+software rasterizer (`raster.c`, from the GTA2 recomp), and
 serves the disc tree to the game as a CD-ROM drive inside the process only.
 The shell's 8-bit GDI frames and the sim's 16-bit DirectDraw frames both reach
 the frame hook for screenshots.
@@ -113,6 +142,10 @@ build\mw2recomp.exe --run --headless        on a private desktop of its own, mut
   --keys "10:click:320:340,18:enter,26:click:315:410,60:shot=cockpit.bmp"
                                             scripted input and screenshots
   --watchdog S   --frames N   --sound   --files   --native-trace   --peek ADDR:LEN
+  --classic                                 the original: software 3D at 640x480
+  --res WxH                                 headless: the picture's size (1920x1080)
+  --wide X                                  Hor+ factor (default: the picture's shape; 1: 4:3)
+  --msaa N   --filter game|nearest|bilinear|trilinear|anisotropic
 ```
 
 `CD_DRIVE=E` uses a real drive (your disc, or a mounted image) instead of the
@@ -120,7 +153,9 @@ disc tree in `game\`.
 
 ## Documentation
 
-- [docs/bringup.md](docs/bringup.md): what is in the trilogy, the walls hit so far and their fixes, and what is next
+- [docs/bringup.md](docs/bringup.md): what is in the trilogy, the walls hit so far and their fixes
+- [docs/remaster.md](docs/remaster.md): the 3D on the GPU, Hor+, and how they were checked
+- [ROADMAP.md](ROADMAP.md) and [CHANGELOG.md](CHANGELOG.md)
 
 ## Contributors
 
