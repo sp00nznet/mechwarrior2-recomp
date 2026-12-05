@@ -1,0 +1,18 @@
+{
+  "title": "MechWarrior 2",
+  "repo": "sp00nznet/mechwarrior2-recomp",
+  "accent": "#c8402c",
+  "note": {
+    "windows": "Point it at the folder holding your Titanium Trilogy MechWarrior 2 disc image (MW2_TT_1.iso, with its .cue for the CD music; unzip it first if it came as a .zip). Nothing is mounted or run. The build takes about 10 minutes and 2 GB. Python and the Visual Studio Build Tools are installed if they are missing; the Build Tools are about 3 GB and add 15 to 30 minutes, and Windows asks for permission once. This builds MechWarrior 2 itself; Ghost Bear's Legacy and Mercenaries are built by hand (see the README).",
+    "default": "MechWarrior 2 builds on Windows only for now: the recompiled game runs on Windows' own Direct3D 11. Use the Windows installer."
+  },
+  "game": {
+    "name": "MechWarrior 2: Titanium Trilogy (disc 1 image)",
+    "files": ["MW2_TT_1.iso"]
+  },
+  "sources": [{ "repo": "sp00nznet/pcrecomp", "ref": "main", "dir": "tools" }],
+  "setup": {
+    "windows": ["cmd", "/c", "Setup.cmd", "-Yes", "-GameDir", "{game}"]
+  },
+  "play": "MechWarrior 2.*"
+}

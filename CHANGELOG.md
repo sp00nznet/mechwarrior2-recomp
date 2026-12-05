@@ -4,8 +4,15 @@ All notable changes. Format: [Keep a Changelog](https://keepachangelog.com/en/1.
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-04
+
 ### Added
 
+- `Setup.cmd` (`tools/setup.ps1`): unpacks your MechWarrior 2 disc image,
+  rebases, catalogs, lifts and builds, and leaves a MechWarrior 2 shortcut;
+  `-Yes` and `-GameDir` for recomp-launcher, whose installer
+  (`launcher/launcher.json`, `.github/workflows/installer.yml`) is on each
+  release.
 - **The 3D on the GPU.** `d3d5.c` hands the sim's Direct3D 5 `DrawPrimitive`
   triangles to pcrecomp's `gpu3d` (Direct3D 11, pcrecomp#223). They are
   drawn at the size of the picture, with 4x MSAA and 16x anisotropic

@@ -21,6 +21,35 @@ images with their `.cue`, raw 2352-byte sectors as IsoBuster writes them, or
 2048-byte ISOs), Windows 10 or 11, and about 6 GB free. Nothing from the game
 is in this repository or downloaded for you.
 
+### Installer
+
+1. Download `MW2-Recomp-Installer-windows-x64.exe` from the
+   [latest release](https://github.com/sp00nznet/mechwarrior2-recomp/releases/latest).
+   It isn't signed: if Windows SmartScreen asks, click **More info**, then
+   **Run anyway**.
+2. Choose the folder holding your MechWarrior 2 disc image (`MW2_TT_1.iso`,
+   with its `.cue` for the CD music; unzip it first if it came as a `.zip`),
+   then **Build**. It fetches this repository and pcrecomp as source, installs
+   Python and the Visual Studio Build Tools if they are missing (Windows asks
+   for permission once) and runs `Setup.cmd`. Nothing from the game is
+   downloaded.
+3. Click **Play**.
+
+### Setup.cmd
+
+Double-click **`Setup.cmd`** in a download of this repository. It checks for
+Python with `pefile`, `capstone` and `unicorn`, pcrecomp (beside this folder
+as `..\tools`, cloned there if missing) and the Visual Studio 2022 C++
+compiler, and asks before installing any of them. Then it unpacks the
+MechWarrior 2 disc image (`Setup.cmd -GameDir <folder>` skips the question,
+`-Yes` answers yes), rebases, catalogs, lifts and builds, and leaves a
+**MechWarrior 2** shortcut in the folder. A rerun skips finished steps; the
+details go to `setup.log`. From a fresh clone on an 8-core Windows VM it
+took about 6 minutes, then the game reached its title screen. It runs steps
+0 to 5 below for MechWarrior 2;
+Ghost Bear's Legacy and Mercenaries are built by hand, with the same steps
+and their own discs.
+
 Prerequisites: **Python 3.10+** with `pefile`, `capstone`, `unicorn` and
 `Pillow`, **Visual Studio 2022** (or its Build Tools) with *Desktop development
 with C++*, **CMake 3.20+** and **Ninja**, and pcrecomp beside this
@@ -58,7 +87,7 @@ over, the game does not.
 
 ## Status
 
-**v0.2.0-dev.** All three games lift with 0 errors. *MechWarrior 2*
+**v0.1.0, playable.** All three games lift with 0 errors. *MechWarrior 2*
 runs from its title screen through Instant Action into a mission, in the 3D
 cockpit, with its HUD. The game's own Direct3D renderer draws it on the GPU
 (Direct3D 11) at any resolution, widescreen as Hor+, at about 40 frames a
