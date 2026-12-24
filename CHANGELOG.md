@@ -4,6 +4,13 @@ All notable changes. Format: [Keep a Changelog](https://keepachangelog.com/en/1.
 
 ## [Unreleased]
 
+### Fixed
+
+- softdd: text and pictures the game draws with GDI on an 8-bit surface get
+  the current palette. The surface kept the colors it was made with, often
+  from before the palette was set. Found by
+  [@CodaLilitari](https://github.com/CodaLilitari) (sp00nznet/swgb-recomp#8).
+
 ## [0.1.0] - 2026-12-04
 
 ### Added
