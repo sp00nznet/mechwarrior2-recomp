@@ -8,9 +8,8 @@ from your own disc into its own `mw2recomp.exe`, `gblrecomp.exe` or
 `mercsrecomp.exe`.
 
 Built on the [pcrecomp](https://github.com/sp00nznet/pcrecomp) toolchain
-(main, from pcrecomp#223: the GPU renderer, `runtime/gpu3d`). The family: the first MechWarrior (1989, DOS) is recompiled in
-[mechwarrior1-recomp](https://github.com/sp00nznet/mechwarrior1-recomp), and
-MechWarrior 3 in [mechwarrior3-recomp](https://github.com/sp00nznet/mechwarrior3-recomp).
+(main, from pcrecomp#223: the GPU renderer, `runtime/gpu3d`). MechWarrior 3 is recompiled in
+[mechwarrior3-recomp](https://github.com/sp00nznet/mechwarrior3-recomp).
 
 ![In the cockpit, on the GPU at 1920x1080, Hor+](docs/screenshots/cockpit-1080p.png)
 
